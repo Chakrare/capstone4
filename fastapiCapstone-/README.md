@@ -4,6 +4,20 @@ A small modular FastAPI service for registering and managing network devices. Ro
 
 Device and alert data is stored in the local `netpulse.db` SQLite database and persists across application restarts.
 
+## Logging
+
+Application logs default to INFO and emit one JSON object per event. For example:
+
+```json
+{"event":"request_completed","level":"info","timestamp":"2026-12-01T06:59:43Z","request_id":"lab-trace-401","method":"PATCH","path":"/devices/{device_id}/status","status_code":200,"duration_ms":30.65}
+```
+
+`request_id` identifies a single HTTP request and correlates its events. HTTP responses include the same `X-Request-ID`; incoming IDs must be 1-64 ASCII letters, numbers, underscores, or hyphens, otherwise a new ID is generated. `device_id` identifies a device across requests and is logged as a SHA-256 fingerprint, not the raw ID. Fingerprints are deterministic and should not be treated as secret if device IDs are predictable.
+
+INFO events record registration requests, successful registrations, status changes, offline alert creation, and request completion. Repeating the current status does not produce a status-change event. WARNING events record handled device-not-found and duplicate-device errors. ERROR events record unexpected exceptions with their type and stack frame locations, without exception messages.
+
+Application events exclude query strings and request bodies. Top-level fields named `password`, `token`, `api_key`, `authorization`, or `secret` are redacted case-insensitively. Redaction is a last-resort safety net: developers must still avoid logging whole bodies, personal data, nested sensitive structures, credentials, connection URLs, and raw exception messages. Uvicorn's separate access logs can include raw paths and query strings, so never put secrets in URLs.
+
 ## Setup
 
 From the project root, create and activate a virtual environment, then install the dependencies:
@@ -26,7 +40,7 @@ Open [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) for the interactiv
 
 ## Runtime model
 
-Uvicorn is the ASGI server, and FastAPI is the ASGI application it runs. ASGI supports asynchronous endpoints such as the simulated device probe. That probe currently performs a synchronous SQLAlchemy lookup inside its async handler, which briefly blocks the event loop; this is a small-lab trade-off, not a production pattern. A production service should use an async database driver or offload synchronous database work. The older WSGI interface is synchronous and does not provide ASGI's native async endpoint model.
+Uvicorn is the ASGI server, and FastAPI is the ASGI application it runs. ASGI supports asynchronous endpoints such as the simulated device probe. The application uses synchronous SQLAlchemy sessions; in particular, the probe performs a synchronous lookup inside its async handler, which briefly blocks the event loop. This is a small-lab trade-off, not a production pattern. A production service should use an async database driver or offload synchronous database work. The older WSGI interface is synchronous and does not provide ASGI's native async endpoint model.
 
 Run the standalone asynchronous probe timing demo from the project root (no database or API server required):
 

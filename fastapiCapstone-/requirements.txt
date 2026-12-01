@@ -2,4 +2,6 @@ fastapi>=0.121
 uvicorn[standard]
 pydantic
 SQLAlchemy>=2,<3
+structlog
+httpx
 pytest

@@ -1,5 +1,11 @@
+import hashlib
+import json
+import logging
+from datetime import datetime
+
 import pytest
 
+from app.logging_config import configure_logging
 from app.models import DeviceCreate
 from app.repositories.device_repository import InMemoryDeviceRepository
 from app.services.device_service import (
@@ -10,7 +16,12 @@ from app.services.device_service import (
 
 
 @pytest.fixture
-def service_and_repository() -> tuple[DeviceService, InMemoryDeviceRepository]:
+def service_and_repository(caplog, monkeypatch) -> tuple[DeviceService, InMemoryDeviceRepository]:
+    app_logger = logging.getLogger("app")
+    monkeypatch.setattr(app_logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(app_logger, "level", app_logger.level)
+    monkeypatch.setattr(app_logger, "propagate", app_logger.propagate)
+    configure_logging()
     repository = InMemoryDeviceRepository()
     return DeviceService(repository), repository
 
@@ -34,6 +45,60 @@ def test_registration(service_and_repository) -> None:
     assert device.status == "online"
     assert service.get("router-01") == device
     assert service.list() == [device]
+
+
+def test_registration_logs_safe_event(service_and_repository, caplog) -> None:
+    service, _ = service_and_repository
+    device_id = "router-01\npassword=secret"
+
+    with caplog.at_level(logging.INFO, logger="app.services.device_service"):
+        service.register(make_device(device_id))
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.INFO
+    event = json.loads(caplog.records[0].getMessage())
+    assert set(event) == {"event", "level", "timestamp", "device_id"}
+    assert event["event"] == "device_registered"
+    assert event["level"] == "info"
+    assert event["device_id"] == hashlib.sha256(device_id.encode()).hexdigest()
+    assert datetime.fromisoformat(event["timestamp"]).utcoffset().total_seconds() == 0
+    assert "secret" not in caplog.text
+
+
+def test_missing_device_does_not_log_in_service(service_and_repository, caplog) -> None:
+    service, _ = service_and_repository
+    device_id = "missing\ntoken=secret"
+
+    with caplog.at_level(logging.WARNING, logger="app.services.device_service"):
+        with pytest.raises(DeviceNotFoundError):
+            service.get(device_id)
+
+    assert not caplog.records
+
+
+def test_missing_device_during_status_update_does_not_log_in_service(service_and_repository, monkeypatch, caplog) -> None:
+    service, repository = service_and_repository
+    service.register(make_device())
+    caplog.clear()
+    monkeypatch.setattr(repository, "update_status", lambda device_id, status: None)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.device_service"):
+        with pytest.raises(DeviceNotFoundError, match="Device 'router-01' was not found"):
+            service.update_status("router-01", "offline")
+
+    assert not caplog.records
+
+
+def test_duplicate_registration_does_not_log_success(service_and_repository, caplog) -> None:
+    service, _ = service_and_repository
+    service.register(make_device())
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger="app.services.device_service"):
+        with pytest.raises(DeviceAlreadyExistsError):
+            service.register(make_device())
+
+    assert not caplog.records
 
 
 def test_empty_device_summary(service_and_repository) -> None:
@@ -129,3 +194,42 @@ def test_repeated_offline_update_does_not_create_another_alert(service_and_repos
     service.update_status("router-01", "offline")
 
     assert len(repository.list_alerts()) == 1
+
+
+def test_status_transition_events_follow_alert_rule(service_and_repository, caplog) -> None:
+    service, repository = service_and_repository
+    service.register(make_device())
+    caplog.clear()
+
+    service.update_status("router-01", "offline")
+    events = [json.loads(record.getMessage()) for record in caplog.records]
+    assert [event["event"] for event in events] == [
+        "device_status_changed", "offline_alert_created"
+    ]
+    assert all(event["level"] == "info" for event in events)
+    assert all(event["device_id"] == hashlib.sha256(b"router-01").hexdigest() for event in events)
+    assert len(repository.list_alerts()) == 1
+
+    caplog.clear()
+    service.update_status("router-01", "offline")
+    assert not caplog.records
+
+    service.update_status("router-01", "online")
+    assert [json.loads(record.getMessage())["event"] for record in caplog.records] == [
+        "device_status_changed"
+    ]
+    assert len(repository.list_alerts()) == 1
+
+
+def test_failed_alert_creation_does_not_log_success(service_and_repository, monkeypatch, caplog) -> None:
+    service, repository = service_and_repository
+    service.register(make_device())
+    caplog.clear()
+
+    def fail_save(alert):
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(repository, "save_alert", fail_save)
+    with pytest.raises(RuntimeError, match="save failed"):
+        service.update_status("router-01", "offline")
+    assert not caplog.records
